@@ -1,0 +1,172 @@
+---
+- name: Install Notepad++ on Windows
+  hosts: all
+  gather_facts: false
+  become: true
+  become_method: runas
+  become_user: Administrator
+
+  collections:
+    - ansible.windows
+    - amazon.aws
+    - community.aws
+
+  vars:
+    ae_hide_sensitive_data: true
+    ae_awx_cross_account_role: "arn:aws:iam::{{ owner_id }}:role/CrossAccountSignin-infra"
+    aws_pem_secret_name: my-windows-key
+    ansible_host: "{{ private_ip_address }}"
+    ansible_user: '.\Administrator'
+    ansible_winrm_transport: ntlm
+    notepadplusplus_package_name: notepadplusplus
+    notepadplusplus_version: ""
+    notepadplusplus_install_paths:
+      - C:\Program Files\Notepad++\notepad++.exe
+      - C:\Program Files (x86)\Notepad++\notepad++.exe
+
+  pre_tasks:
+    - name: Validate EC2 password bootstrap variables
+      ansible.builtin.assert:
+        that:
+          - instance_id is defined
+          - private_ip_address is defined
+          - placement is defined
+          - placement.region is defined
+          - owner_id is defined
+        fail_msg: >-
+          The EC2 inventory source must provide instance_id, private_ip_address,
+          placement.region, and owner_id for EC2 Windows password decryption.
+      delegate_to: localhost
+      become: false
+
+    - name: Assume target account role for Windows password retrieval
+      amazon.aws.sts_assume_role:
+        role_arn: "{{ ae_awx_cross_account_role }}"
+        role_session_name: NotepadPlusPlusInstall
+      register: assumed_role
+      delegate_to: localhost
+      changed_when: false
+      become: false
+      no_log: "{{ ae_hide_sensitive_data }}"
+
+    - name: Retrieve EC2 key from AWS Secrets Manager
+      ansible.builtin.set_fact:
+        pem_secret: >-
+          {{ lookup(
+            'amazon.aws.aws_secret',
+            aws_pem_secret_name,
+            region=placement.region,
+            access_key=assumed_role.sts_creds.access_key,
+            secret_key=assumed_role.sts_creds.secret_key,
+            session_token=assumed_role.sts_creds.session_token
+          ) }}
+      delegate_to: localhost
+      become: false
+      no_log: "{{ ae_hide_sensitive_data }}"
+
+    - name: Validate EC2 key secret
+      ansible.builtin.assert:
+        that:
+          - pem_secret | length > 0
+          - "'BEGIN' in pem_secret"
+          - "'PRIVATE KEY' in pem_secret"
+        fail_msg: >-
+          AWS Secrets Manager does not contain a readable PEM private key in
+          {{ aws_pem_secret_name }}.
+      delegate_to: localhost
+      become: false
+      no_log: "{{ ae_hide_sensitive_data }}"
+
+    - name: Decrypt EC2 Administrator password
+      community.aws.ec2_win_password:
+        instance_id: "{{ instance_id }}"
+        region: "{{ placement.region }}"
+        key_data: "{{ pem_secret }}"
+        access_key: "{{ assumed_role.sts_creds.access_key }}"
+        secret_key: "{{ assumed_role.sts_creds.secret_key }}"
+        session_token: "{{ assumed_role.sts_creds.session_token }}"
+        wait: true
+      register: instance_password
+      delegate_to: localhost
+      become: false
+      no_log: "{{ ae_hide_sensitive_data }}"
+
+    - name: Set Windows connection credentials
+      ansible.builtin.set_fact:
+        ansible_user: '.\Administrator'
+        ansible_password: "{{ instance_password.win_password }}"
+        ansible_become_password: "{{ instance_password.win_password }}"
+      no_log: "{{ ae_hide_sensitive_data }}"
+
+  tasks:
+    - name: Gathering facts
+      ansible.builtin.setup:
+        gather_timeout: 30
+
+    - name: Ensure Chocolatey is installed
+      ansible.windows.win_powershell:
+        script: |
+          $Ansible.Changed = $false
+          $chocolateyExecutable = Join-Path $env:ProgramData 'chocolatey\bin\choco.exe'
+
+          if (-not (Test-Path -LiteralPath $chocolateyExecutable)) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Set-ExecutionPolicy Bypass -Scope Process -Force
+            Invoke-Expression ((New-Object Net.WebClient).DownloadString(
+              'https://community.chocolatey.org/install.ps1'
+            ))
+            $Ansible.Changed = $true
+          }
+
+          if (-not (Test-Path -LiteralPath $chocolateyExecutable)) {
+            throw 'Chocolatey installation completed, but choco.exe is unavailable.'
+          }
+
+    - name: Install Notepad++
+      ansible.windows.win_powershell:
+        parameters:
+          PackageName: "{{ notepadplusplus_package_name }}"
+          PackageVersion: "{{ notepadplusplus_version }}"
+          InstallPaths: "{{ notepadplusplus_install_paths }}"
+        script: |
+          param(
+            [string]$PackageName,
+            [string]$PackageVersion,
+            [string[]]$InstallPaths
+          )
+
+          $Ansible.Changed = $false
+          $isInstalled = $InstallPaths | Where-Object { Test-Path -LiteralPath $_ }
+          $chocolateyExecutable = Join-Path $env:ProgramData 'chocolatey\bin\choco.exe'
+
+          if (-not $isInstalled) {
+            $arguments = @('install', $PackageName, '--yes', '--no-progress')
+            if ($PackageVersion) {
+              $arguments += @('--version', $PackageVersion)
+            }
+
+            & $chocolateyExecutable @arguments
+            if ($LASTEXITCODE -notin @(0, 1641, 3010)) {
+              throw "Chocolatey failed to install $PackageName (exit code $LASTEXITCODE)."
+            }
+
+            $Ansible.Changed = $true
+          }
+      register: notepadplusplus_install
+
+    - name: Check Notepad++ installation paths
+      ansible.windows.win_stat:
+        path: "{{ item }}"
+      loop: "{{ notepadplusplus_install_paths }}"
+      register: notepadplusplus_paths
+      changed_when: false
+
+    - name: Confirm Notepad++ is installed
+      ansible.builtin.assert:
+        that:
+          - notepadplusplus_paths.results | selectattr('stat.exists') | list | length > 0
+        success_msg: >-
+          Notepad++ is installed on {{ inventory_hostname }}.
+        fail_msg: >-
+          Chocolatey completed, but Notepad++ was not found in the expected paths
+          on {{ inventory_hostname }}.
